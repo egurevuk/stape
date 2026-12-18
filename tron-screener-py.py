@@ -10,6 +10,7 @@ Streamlit secret (App settings -> Secrets):
     TRONGRID_API_KEY = "your-key"
 """
 
+import os
 import random
 import threading
 import time
@@ -36,11 +37,47 @@ PERIODS = ["Last month", "This month", "Last 7 days", "Last 30 days", "Last 90 d
 
 
 # -- API helpers ---------------------------------------------------------------
-def api_key():
+KEY_NAMES = {"TRONGRIDAPIKEY", "TRONPROAPIKEY", "TRONAPIKEY", "TRONGRIDKEY", "APIKEY"}
+
+
+def _normalise(name):
+    return "".join(ch for ch in str(name).upper() if ch.isalnum())
+
+
+def _walk_secrets(node, prefix=""):
+    """Yield (name, value) for every secret, including ones nested inside [sections]."""
     try:
-        return st.secrets["TRONGRID_API_KEY"]
+        keys = list(node.keys())
     except Exception:
-        return ""
+        return
+    for k in keys:
+        try:
+            value = node[k]
+        except Exception:
+            continue
+        if hasattr(value, "keys"):
+            yield from _walk_secrets(value, f"{prefix}{k}.")
+        else:
+            yield f"{prefix}{k}", value
+
+
+def secret_names():
+    """Names (never values) of the secrets the app can see, for troubleshooting."""
+    try:
+        return [name for name, _ in _walk_secrets(st.secrets)]
+    except Exception:
+        return []
+
+
+def api_key():
+    """TronGrid key from Streamlit secrets (any capitalisation, any section) or the environment."""
+    try:
+        for name, value in _walk_secrets(st.secrets):
+            if _normalise(name.split(".")[-1]) in KEY_NAMES and str(value).strip():
+                return str(value).strip().strip('"').strip("'")
+    except Exception:
+        pass
+    return os.environ.get("TRONGRID_API_KEY", "").strip()
 
 
 def api_headers():
@@ -532,8 +569,16 @@ def main():
         else:
             trx_usd = st.number_input("TRX price in USD (live rate unavailable)", 0.0001, 100.0, 0.25, 0.01, format="%.4f")
 
-        if not api_key():
-            st.warning("No TRONGRID_API_KEY secret found. Scans will work but run slowly.")
+        if api_key():
+            st.caption("TronGrid API key: loaded")
+        else:
+            names = secret_names()
+            seen = ", ".join(names) if names else "none"
+            st.warning(
+                "No TronGrid API key found, so scans run slowly. "
+                f"Secret names this app can see: {seen}. "
+                'Expected a line like TRONGRID_API_KEY = "your-key".'
+            )
 
         run_btn = st.button("Scan wallet", use_container_width=True, type="primary")
 
