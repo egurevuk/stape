@@ -12,6 +12,7 @@ Streamlit secret (App settings -> Secrets):
 
 import os
 import random
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -164,6 +165,7 @@ def throttle():
 def make_session():
     session = requests.Session()
     session.headers.update(api_headers())
+    session.key_rejected = False
     session.mount("https://", HTTPAdapter(pool_connections=LOOKUP_WORKERS, pool_maxsize=LOOKUP_WORKERS))
     return session
 
@@ -175,6 +177,11 @@ def request_json(session, method, url, params=None, body=None, attempts=6):
         retry_after = None
         try:
             r = session.request(method, url, params=params, json=body, timeout=20)
+            if r.status_code == 401 and "TRON-PRO-API-KEY" in session.headers:
+                # TronGrid rejected the key: carry on without it instead of failing the scan
+                session.headers.pop("TRON-PRO-API-KEY", None)
+                session.key_rejected = True
+                r = session.request(method, url, params=params, json=body, timeout=20)
             if r.status_code in (403, 429, 500, 502, 503, 504):
                 retry_after = r.headers.get("Retry-After")
             r.raise_for_status()
@@ -569,7 +576,14 @@ def main():
         else:
             trx_usd = st.number_input("TRX price in USD (live rate unavailable)", 0.0001, 100.0, 0.25, 0.01, format="%.4f")
 
-        if api_key():
+        key = api_key()
+        if key and not re.fullmatch(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", key):
+            st.warning(
+                f"The stored API key is {len(key)} characters and does not look like a TronGrid key, "
+                "which is 36 characters in the form xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx. "
+                "Check the value in Secrets."
+            )
+        elif key:
             st.caption("TronGrid API key: loaded")
         else:
             names = secret_names()
@@ -612,6 +626,7 @@ def main():
                     "txs": txs,
                     "failed": counts["failed"],
                     "single": counts.get("single", 0),
+                    "key_rejected": session.key_rejected,
                     "truncated": truncated,
                     "seconds": time.time() - t0,
                 }
@@ -630,6 +645,12 @@ def main():
     if scan.get("single"):
         note += f" {scan['single']:,} transactions needed an individual lookup."
     st.caption(note)
+    if scan.get("key_rejected"):
+        st.warning(
+            "TronGrid rejected the API key (401 Unauthorized), so this scan ran without it and was slower. "
+            "Copy the key again from your TronGrid dashboard into Secrets, and check the key is still "
+            "active and has no access restrictions switched on."
+        )
     if scan.get("truncated"):
         st.warning(
             f"This wallet has more than {MAX_TX:,} outgoing USDT transfers in the period, so only the most "
