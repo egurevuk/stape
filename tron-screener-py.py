@@ -11,6 +11,7 @@ Streamlit secret (App settings -> Secrets):
 """
 
 import random
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, time as dtime, timedelta, timezone
@@ -22,24 +23,29 @@ from requests.adapters import HTTPAdapter
 
 # -- Config --------------------------------------------------------------------
 USDT_CONTRACT = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
-TRONSCAN_BASE = "https://apilist.tronscanapi.com/api"
 TRONGRID_BASE = "https://api.trongrid.io"
 FALLBACK_ENERGY_PRICE_SUN = 100  # used only if the network price cannot be fetched
-MAX_TX = 10000          # most transfers scanned per period
-PAGE_SIZE = 50
-DEFAULT_WORKERS = 8     # parallel requests
+MAX_TX = 20000          # most outgoing transfers scanned per period
+MAX_WALLET_TX = 60000   # most wallet transactions read for fee data
+PAGE_SIZE = 200         # TronGrid maximum
+LOOKUP_WORKERS = 4      # parallel single-transaction lookups (fallback only)
+MIN_INTERVAL = 0.1      # seconds between requests, to stay under TronGrid's rate limit
 DAY_MS = 86_400_000
 
 PERIODS = ["Last month", "This month", "Last 7 days", "Last 30 days", "Last 90 days", "Custom range"]
 
 
 # -- API helpers ---------------------------------------------------------------
+def api_key():
+    try:
+        return st.secrets["TRONGRID_API_KEY"]
+    except Exception:
+        return ""
+
+
 def api_headers():
     headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
-    try:
-        key = st.secrets["TRONGRID_API_KEY"]
-    except Exception:
-        key = ""
+    key = api_key()
     if key:
         headers["TRON-PRO-API-KEY"] = key
     return headers
@@ -104,26 +110,46 @@ def get_energy_per_staked_trx(wallet):
         return None
 
 
-# -- Data fetching -------------------------------------------------------------
-def make_session(workers):
-    """One shared connection pool for all parallel requests."""
+# -- Data fetching (TronGrid) ---------------------------------------------------
+_rate_lock = threading.Lock()
+_last_request = [0.0]
+
+
+def throttle():
+    """Space requests out so parallel workers never exceed the rate limit together."""
+    with _rate_lock:
+        wait = MIN_INTERVAL - (time.monotonic() - _last_request[0])
+        if wait > 0:
+            time.sleep(wait)
+        _last_request[0] = time.monotonic()
+
+
+def make_session():
     session = requests.Session()
     session.headers.update(api_headers())
-    session.mount("https://", HTTPAdapter(pool_connections=workers, pool_maxsize=workers))
+    session.mount("https://", HTTPAdapter(pool_connections=LOOKUP_WORKERS, pool_maxsize=LOOKUP_WORKERS))
     return session
 
 
-def get_retry(session, url, params=None, attempts=5):
-    """GET with retries, backing off when the API rate-limits or errors."""
+def request_json(session, method, url, params=None, body=None, attempts=6):
+    """Request with throttling; waits and retries when TronGrid rate-limits or errors."""
     for i in range(attempts):
+        throttle()
+        retry_after = None
         try:
-            r = session.get(url, params=params, timeout=20)
+            r = session.request(method, url, params=params, json=body, timeout=20)
+            if r.status_code in (403, 429, 500, 502, 503, 504):
+                retry_after = r.headers.get("Retry-After")
             r.raise_for_status()
             return r.json()
         except Exception:
             if i == attempts - 1:
                 raise
-            time.sleep(0.5 * 2 ** i + random.random() * 0.3)
+            try:
+                delay = float(retry_after)
+            except (TypeError, ValueError):
+                delay = 2 ** i
+            time.sleep(min(delay, 30) + random.random() * 0.3)
 
 
 @st.cache_resource
@@ -132,60 +158,52 @@ def tx_detail_cache():
     return {}
 
 
-def fetch_transfer_page(session, wallet, ts_start, ts_end, start):
+def fetch_page(session, url, params, fingerprint):
+    p = dict(params)
+    if fingerprint:
+        p["fingerprint"] = fingerprint
+    data = request_json(session, "GET", url, params=p)
+    if data.get("success") is False:
+        raise RuntimeError(data.get("error") or "TronGrid returned an error")
+    return data.get("data") or [], (data.get("meta") or {}).get("fingerprint")
+
+
+def fetch_outgoing(session, wallet, ts_start, ts_end, status_text):
+    """Outgoing USDT transfers only, 200 per request. Returns (transfers, truncated)."""
+    url = f"{TRONGRID_BASE}/v1/accounts/{wallet}/transactions/trc20"
     params = {
-        "limit": PAGE_SIZE,
-        "start": start,
-        "relatedAddress": wallet,
+        "only_from": "true",
+        "only_confirmed": "true",
         "contract_address": USDT_CONTRACT,
-        "start_timestamp": ts_start,
-        "end_timestamp": ts_end,
-        "db_version": 1,
+        "min_timestamp": ts_start,
+        "max_timestamp": ts_end,
+        "limit": PAGE_SIZE,
     }
-    data = get_retry(session, f"{TRONSCAN_BASE}/token_trc20/transfers", params)
-    items = data.get("token_transfers") or data.get("data") or []
-    total = data.get("total") or data.get("rangeTotal") or len(items)
-    return items, total
-
-
-def fetch_outgoing(session, wallet, ts_start, ts_end, workers, progress_bar, status_text):
-    """Returns (outgoing transfers, truncated flag). Pages are fetched in parallel."""
-    status_text.text("Fetching transfers...")
-    first_items, total = fetch_transfer_page(session, wallet, ts_start, ts_end, 0)
-    pages = {0: first_items}
-
-    starts = list(range(PAGE_SIZE, min(total, MAX_TX), PAGE_SIZE)) if len(first_items) == PAGE_SIZE else []
-    if starts:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {
-                pool.submit(fetch_transfer_page, session, wallet, ts_start, ts_end, st_): st_
-                for st_ in starts
-            }
-            for done, fut in enumerate(as_completed(futures), 1):
-                pages[futures[fut]] = fut.result()[0]
-                progress_bar.progress(0.2 * done / len(starts))
-                status_text.text(f"Fetching transfers... page {done + 1}/{len(starts) + 1}")
-
-    by_hash = {}
-    for start in sorted(pages):
-        for t in pages[start]:
-            from_addr = t.get("from_address") or t.get("transferFromAddress", "")
-            if from_addr.lower() != wallet.lower():
+    by_hash, fingerprint, truncated = {}, None, False
+    while True:
+        batch, fingerprint = fetch_page(session, url, params, fingerprint)
+        for t in batch:
+            if t.get("type", "Transfer") != "Transfer" or t.get("from") != wallet:
                 continue
-            tx_hash = t.get("transaction_id") or t.get("transactionHash", "")
-            usdt = int(t.get("quant") or t.get("amount") or t.get("value") or 0) / 1e6
+            tx_hash = t.get("transaction_id", "")
+            usdt = int(t.get("value") or 0) / 1e6
             if tx_hash in by_hash:
                 # several transfers inside one transaction: count the fee once
                 by_hash[tx_hash]["usdt"] += usdt
                 continue
             by_hash[tx_hash] = {
                 "tx_hash": tx_hash,
-                "timestamp": t.get("block_ts") or t.get("blockTimestamp") or 0,
-                "to_addr": t.get("to_address") or t.get("transferToAddress", ""),
+                "timestamp": t.get("block_timestamp") or 0,
+                "to_addr": t.get("to", ""),
                 "usdt": usdt,
             }
-
-    return list(by_hash.values()), total > MAX_TX
+        status_text.text(f"Fetching outgoing USDT transfers... {len(by_hash):,} found")
+        if not fingerprint or not batch:
+            break
+        if len(by_hash) >= MAX_TX:
+            truncated = True
+            break
+    return list(by_hash.values()), truncated
 
 
 EMPTY_DETAIL = {
@@ -194,67 +212,107 @@ EMPTY_DETAIL = {
 }
 
 
-def fetch_tx_detail(session, tx_hash):
-    """Energy and fee figures for one transaction. Raises if the API call fails."""
-    data = get_retry(session, f"{TRONSCAN_BASE}/transaction-info", {"hash": tx_hash})
-    cost = data.get("cost")
-    if not cost:
-        raise ValueError("no cost data returned")
-
-    energy_total = cost.get("energy_usage_total", 0)
-    energy_staked = cost.get("energy_usage", 0)
-    energy_burned = max(energy_total - energy_staked, 0)
-    energy_fee = cost.get("energy_fee", 0)
-    net_fee = cost.get("net_fee", 0)
-    total_fee_sun = cost.get("fee", 0)
-    trx_burned = total_fee_sun / 1e6 if total_fee_sun else (energy_fee + net_fee) / 1e6
-
-    energy_fee_cost = cost.get("energy_fee_cost", 0) or FALLBACK_ENERGY_PRICE_SUN
-    price_sun = (energy_fee / energy_burned) if energy_burned > 0 else energy_fee_cost
-    trx_saved = energy_staked * price_sun / 1e6
-
+def build_detail(energy_total, energy_staked, origin_energy, energy_fee, net_fee, total_fee, network_price_sun):
+    """Turn raw receipt numbers (energy units and SUN) into the figures the report shows."""
+    energy_burned = max(energy_total - energy_staked - origin_energy, 0)
+    price_sun = (energy_fee / energy_burned) if energy_burned > 0 and energy_fee > 0 else network_price_sun
     return {
         "energy_total": energy_total,
         "energy_staked": energy_staked,
         "energy_burned": energy_burned,
-        "trx_burned": trx_burned,
-        "trx_saved": trx_saved,
-        "energy_price_sun": energy_fee_cost,
+        "trx_burned": max(total_fee, energy_fee + net_fee) / 1e6,
+        "trx_saved": energy_staked * price_sun / 1e6,
+        "energy_price_sun": price_sun,
     }
 
 
-def enrich(session, txs, workers, progress_bar, status_text):
-    """Adds fee details to every transaction, in parallel. Returns the number that failed."""
+def fetch_fee_map(session, wallet, ts_start, ts_end, needed, network_price_sun, status_text):
+    """
+    Fee details for many transactions at once: reads the wallet's own transaction list,
+    200 per request, and keeps the ones in `needed` (a set of hashes).
+    """
+    url = f"{TRONGRID_BASE}/v1/accounts/{wallet}/transactions"
+    params = {
+        "only_from": "true",
+        "only_confirmed": "true",
+        "min_timestamp": ts_start,
+        "max_timestamp": ts_end,
+        "limit": PAGE_SIZE,
+    }
+    found, fingerprint, read = {}, None, 0
+    while len(found) < len(needed):
+        batch, fingerprint = fetch_page(session, url, params, fingerprint)
+        if read == 0 and batch and not any("energy_usage_total" in tx for tx in batch):
+            break  # this list carries no fee data; fall back to single lookups
+        read += len(batch)
+        for tx in batch:
+            tx_hash = tx.get("txID")
+            if tx_hash not in needed or "energy_usage_total" not in tx:
+                continue
+            ret = (tx.get("ret") or [{}])[0]
+            found[tx_hash] = build_detail(
+                tx.get("energy_usage_total", 0), tx.get("energy_usage", 0), 0,
+                tx.get("energy_fee", 0), tx.get("net_fee", 0), ret.get("fee", 0), network_price_sun,
+            )
+        status_text.text(f"Fetching energy & fee details... {len(found):,}/{len(needed):,}")
+        if not fingerprint or not batch or read >= MAX_WALLET_TX:
+            break
+    return found
+
+
+def fetch_tx_detail(session, tx_hash, network_price_sun):
+    """Fee details for one transaction. Raises if the lookup fails."""
+    data = request_json(session, "POST", f"{TRONGRID_BASE}/wallet/gettransactioninfobyid", body={"value": tx_hash})
+    if not data or "receipt" not in data:
+        raise ValueError("no receipt returned")
+    receipt = data["receipt"]
+    return build_detail(
+        receipt.get("energy_usage_total", 0), receipt.get("energy_usage", 0), receipt.get("origin_energy_usage", 0),
+        receipt.get("energy_fee", 0), receipt.get("net_fee", 0), data.get("fee", 0), network_price_sun,
+    )
+
+
+def enrich(session, wallet, ts_start, ts_end, txs, network_price_sun, progress_bar, status_text):
+    """Adds fee details to every transfer. Returns counts: cached, bulk, single, failed."""
     cache = tx_detail_cache()
-    if len(cache) > 100_000:
+    if len(cache) > 200_000:
         cache.clear()
 
-    todo = []
+    counts = {"cached": 0, "bulk": 0, "single": 0, "failed": 0}
+    todo = {}
     for tx in txs:
         if tx["tx_hash"] in cache:
             tx.update(cache[tx["tx_hash"]])
+            counts["cached"] += 1
         else:
-            todo.append(tx)
+            todo[tx["tx_hash"]] = tx
 
-    failed, total = 0, len(txs)
-    done = total - len(todo)
     if todo:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(fetch_tx_detail, session, tx["tx_hash"]): tx for tx in todo}
+        bulk = fetch_fee_map(session, wallet, ts_start, ts_end, set(todo), network_price_sun, status_text)
+        for tx_hash, detail in bulk.items():
+            cache[tx_hash] = detail
+            todo.pop(tx_hash).update(detail)
+            counts["bulk"] += 1
+
+    if todo:
+        total, done = len(todo), 0
+        with ThreadPoolExecutor(max_workers=LOOKUP_WORKERS) as pool:
+            futures = {pool.submit(fetch_tx_detail, session, h, network_price_sun): tx for h, tx in todo.items()}
             for fut in as_completed(futures):
                 tx = futures[fut]
                 try:
                     detail = fut.result()
                     cache[tx["tx_hash"]] = detail
                     tx.update(detail)
+                    counts["single"] += 1
                 except Exception:
                     tx.update(EMPTY_DETAIL)
-                    failed += 1
+                    counts["failed"] += 1
                 done += 1
                 if done % 10 == 0 or done == total:
-                    progress_bar.progress(0.2 + 0.8 * done / total)
-                    status_text.text(f"Fetching energy & fee details... {done}/{total}")
-    return failed
+                    progress_bar.progress(done / total)
+                    status_text.text(f"Looking up remaining transactions one by one... {done:,}/{total:,}")
+    return counts
 
 
 # -- Period selection ----------------------------------------------------------
@@ -474,10 +532,8 @@ def main():
         else:
             trx_usd = st.number_input("TRX price in USD (live rate unavailable)", 0.0001, 100.0, 0.25, 0.01, format="%.4f")
 
-        workers = st.slider(
-            "Parallel requests", 1, 16, DEFAULT_WORKERS,
-            help="Higher is faster. Lower it if a scan reports transactions whose fee details could not be fetched.",
-        )
+        if not api_key():
+            st.warning("No TRONGRID_API_KEY secret found. Scans will work but run slowly.")
 
         run_btn = st.button("Scan wallet", use_container_width=True, type="primary")
 
@@ -495,12 +551,13 @@ def main():
             progress, status = st.progress(0.0), st.empty()
             try:
                 t0 = time.time()
-                session = make_session(workers)
-                txs, truncated = fetch_outgoing(
-                    session, wallet, int(start_dt.timestamp() * 1000), int(end_dt.timestamp() * 1000),
-                    workers, progress, status,
-                )
-                failed = enrich(session, txs, workers, progress, status) if txs else 0
+                session = make_session()
+                ts_start, ts_end = int(start_dt.timestamp() * 1000), int(end_dt.timestamp() * 1000)
+                network_price = get_network_energy_price_sun() or FALLBACK_ENERGY_PRICE_SUN
+                txs, truncated = fetch_outgoing(session, wallet, ts_start, ts_end, status)
+                counts = {"failed": 0}
+                if txs:
+                    counts = enrich(session, wallet, ts_start, ts_end, txs, network_price, progress, status)
                 progress.empty()
                 status.empty()
                 st.session_state["scan"] = {
@@ -508,7 +565,8 @@ def main():
                     "start": start_dt,
                     "end": end_dt,
                     "txs": txs,
-                    "failed": failed,
+                    "failed": counts["failed"],
+                    "single": counts.get("single", 0),
                     "truncated": truncated,
                     "seconds": time.time() - t0,
                 }
@@ -523,16 +581,19 @@ def main():
         return
 
     st.markdown(f"**{scan['wallet']}** · {scan['start']:%d %b %Y} to {scan['end']:%d %b %Y} (UTC)")
-    st.caption(f"Scanned in {scan.get('seconds', 0):.0f} seconds.")
+    note = f"Scanned in {scan.get('seconds', 0):.0f} seconds."
+    if scan.get("single"):
+        note += f" {scan['single']:,} transactions needed an individual lookup."
+    st.caption(note)
     if scan.get("truncated"):
         st.warning(
-            f"This wallet has more than {MAX_TX:,} USDT transfers in the period, so only the most recent "
-            f"{MAX_TX:,} were scanned. Choose a shorter period for complete totals."
+            f"This wallet has more than {MAX_TX:,} outgoing USDT transfers in the period, so only the most "
+            f"recent {MAX_TX:,} were scanned. Choose a shorter period for complete totals."
         )
     if scan.get("failed"):
         st.warning(
-            f"Fee details could not be fetched for {scan['failed']} transactions, so they count as zero "
-            "in the totals. Lower 'Parallel requests' and scan again; transactions already fetched are reused."
+            f"Fee details could not be fetched for {scan['failed']:,} transactions, so they count as zero "
+            "in the totals. Scan again in a minute; transactions already fetched are reused."
         )
     if not scan["txs"]:
         st.warning("No outgoing USDT transactions found in this period.")
